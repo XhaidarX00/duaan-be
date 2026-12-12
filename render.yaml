@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: duaan-backend
+    runtime: docker
+    region: singapore
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: ROOM_TTL_SECONDS
+        value: "300"
+      - key: TELEGRAM_POLLING
+        value: "false"
+      - key: DEV_ALLOW_GUEST
+        value: "false"
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: TELEGRAM_ADMIN_ID
+        sync: false
+      - key: MINI_APP_URL
+        sync: false
+      - key: LLM_BASE_URL
+        value: "https://router.ariaseta.com/v1"
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MODEL
+        value: "deepseek-v4-flash"

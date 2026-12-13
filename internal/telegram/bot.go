@@ -493,6 +493,8 @@ func (b *Bot) handleCallback(ctx context.Context, cq *CallbackQuery) {
 		text, kb = b.buildHowToView()
 	case "help:games":
 		text, kb = b.buildGamesView(ctx)
+	case "help:curhat":
+		text, kb = b.buildCurhatView()
 	case "help:tips":
 		text, kb = b.buildTipsView()
 	default:
@@ -538,6 +540,9 @@ func (b *Bot) buildCompactLaunchKeyboard(ctx context.Context, roomCode string) *
 		{Text: fmt.Sprintf("🎮 Daftar %d Game", gamesCount), CallbackData: "help:games", Style: btnStylePrimary},
 	})
 	rows = append(rows, []inlineKeyboardButton{
+		{Text: "🎙️ Ruang Curhat AI", CallbackData: "help:curhat", Style: btnStyleSuccess},
+	})
+	rows = append(rows, []inlineKeyboardButton{
 		{Text: "✕ Tutup", CallbackData: "help:close", Style: btnStyleDanger},
 	})
 	return &inlineKeyboardMarkup{InlineKeyboard: rows}
@@ -565,6 +570,7 @@ func (b *Bot) buildWelcomeView(ctx context.Context, firstName, roomCode string) 
 			"Main bareng pasangan jarak jauh tanpa registrasi ribet.</blockquote>\n\n"+
 			"• <b>%d Game Interaktif:</b> kuis, tebak gambar/lagu, family 100, deep talk, adu warna, hingga escape room\n"+
 			"• <b>Metode Buat Room Berdua:</b> buat 1 room berdua kode 5 huruf, lalu pilih atau ganti game kapan saja di Lobby\n"+
+			"• <b>Ruang Curhat AI (Solo):</b> panggilan suara privat dengan AI saat butuh teman cerita sendiri\n"+
 			"• <b>Sinkron Real-time:</b> streak otomatis tersimpan ke akun Telegram-mu\n\n"+
 			"<i>Pilih tombol di bawah untuk mulai atau lihat panduan:</i>",
 		escapeHTML(firstName),
@@ -597,6 +603,7 @@ func (b *Bot) buildHelpMenuView(ctx context.Context) (string, *inlineKeyboardMar
 			{Text: fmt.Sprintf("🎮 Daftar %d Game", gamesCount), CallbackData: "help:games", Style: btnStylePrimary},
 		},
 		{
+			{Text: "🎙️ Ruang Curhat AI", CallbackData: "help:curhat", Style: btnStylePrimary},
 			{Text: "💡 Tips & Fitur Room", CallbackData: "help:tips", Style: btnStyleSuccess},
 		},
 	}
@@ -644,6 +651,18 @@ func (b *Bot) buildGamesView(ctx context.Context) (string, *inlineKeyboardMarkup
 		len(games),
 		listBuilder.String(),
 	)
+	return text, b.buildSubMenuKeyboard()
+}
+
+func (b *Bot) buildCurhatView() (string, *inlineKeyboardMarkup) {
+	text := "<b>🎙️ DUAAN • Ruang Curhat AI</b>\n" +
+		"<u>Ngobrol Suara Privat (Bukan Game Berdua)</u>\n\n" +
+		"<blockquote>Fitur ini <b>terpisah dari game berdua</b> — khusus untuk sesi solo &amp; privat lewat tab <b>Curhat</b> di aplikasi (tanpa kode room dan tanpa pasangan).</blockquote>\n\n" +
+		"<blockquote expandable>• <b>Voice Call Real-Time:</b> Ngobrol langsung lewat panggilan suara 2 arah dengan AI yang empatik dan responsif.\n" +
+		"• <b>Pilihan Topik / Suasana Hati:</b> Pilih topik seperti <i>LDR &amp; Hubungan</i>, <i>Rumah &amp; Ortu</i>, <i>Sepi &amp; Lelah</i>, <i>Overthinking</i>, <i>Lagi Capek Aja</i>, atau <i>Curhat Bebas</i>.\n" +
+		"• <b>Kontrol &amp; Privasi:</b> Dilengkapi tombol <b>Mute</b>, toggle <b>Subtitle AI</b>, serta <b>Reset Ingatan</b> kapan saja agar obrolan tetap privat.\n" +
+		"• <b>Kuota Harian:</b> Setiap sesi memiliki batas durasi dan kuota harian yang bisa dipantau langsung di tab Curhat.</blockquote>\n\n" +
+		"<i>Tekan <b>Buka Duaan</b> lalu pilih tab <b>Curhat</b> di bagian bawah untuk mulai.</i>"
 	return text, b.buildSubMenuKeyboard()
 }
 

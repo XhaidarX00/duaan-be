@@ -25,6 +25,12 @@ type Config struct {
 	LLMBaseURL            string
 	LLMAPIKey             string
 	LLMModel              string
+	GeminiAPIKey          string
+	GeminiLiveModel       string
+	GeminiSummaryModel    string
+	GeminiLiveVoice       string
+	CurhatSessionMaxSec   int
+	CurhatDailyQuotaSec   int
 }
 
 func Load() Config {
@@ -85,6 +91,32 @@ func Load() Config {
 		llmModel = "deepseek-v4-flash"
 	}
 
+	liveModel := strings.TrimSpace(os.Getenv("GEMINI_LIVE_MODEL"))
+	if liveModel == "" {
+		liveModel = "gemini-4-live"
+	}
+	summaryModel := strings.TrimSpace(os.Getenv("GEMINI_SUMMARY_MODEL"))
+	if summaryModel == "" {
+		summaryModel = "gemini-2.5-flash-lite"
+	}
+	liveVoice := strings.TrimSpace(os.Getenv("GEMINI_LIVE_VOICE"))
+	if liveVoice == "" {
+		liveVoice = "Fola"
+	}
+
+	sessionMaxSec := 300
+	if raw := strings.TrimSpace(os.Getenv("CURHAT_SESSION_MAX_SEC")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 30 {
+			sessionMaxSec = parsed
+		}
+	}
+	dailyQuotaSec := 900
+	if raw := strings.TrimSpace(os.Getenv("CURHAT_DAILY_QUOTA_SEC")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 60 {
+			dailyQuotaSec = parsed
+		}
+	}
+
 	return Config{
 		Port:                  port,
 		AllowedOrigins:        origins,
@@ -101,6 +133,12 @@ func Load() Config {
 		LLMBaseURL:            llmBaseURL,
 		LLMAPIKey:             strings.TrimSpace(os.Getenv("LLM_API_KEY")),
 		LLMModel:              llmModel,
+		GeminiAPIKey:          strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+		GeminiLiveModel:       liveModel,
+		GeminiSummaryModel:    summaryModel,
+		GeminiLiveVoice:       liveVoice,
+		CurhatSessionMaxSec:   sessionMaxSec,
+		CurhatDailyQuotaSec:   dailyQuotaSec,
 	}
 }
 

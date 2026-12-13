@@ -180,6 +180,45 @@ func TestHandleCallbackCloseDeletesMessage(t *testing.T) {
 	}
 }
 
+func TestHandleCallbackCurhatView(t *testing.T) {
+	var mu sync.Mutex
+	var lastEdit map[string]any
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			lastEdit = body
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer srv.Close()
+
+	bot := NewBot("test-token", "", "https://duaan.vercel.app")
+	bot.apiBaseURL = srv.URL
+
+	bot.handleCallback(context.Background(), &CallbackQuery{
+		ID:   "cq-curhat",
+		From: TGUser{ID: 7, FirstName: "Dika"},
+		Message: &Message{
+			MessageID: 55,
+			Chat:      TGChat{ID: 7},
+		},
+		Data: "help:curhat",
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	gotText, _ := lastEdit["text"].(string)
+	if !strings.Contains(gotText, "Ruang Curhat AI") || !strings.Contains(gotText, "terpisah dari game berdua") {
+		t.Fatalf("unexpected curhat view text: %q", gotText)
+	}
+	assertAllButtonsStyled(t, "help:curhat", lastEdit["reply_markup"])
+}
+
 func TestHandleWebhookSecretAndDispatch(t *testing.T) {
 	done := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -273,3 +273,96 @@ func TestQuestionsDeckWithLLMAndFallback(t *testing.T) {
 		t.Fatalf("expected 200 source=bank, got %d: %s", recBank.Code, recBank.Body.String())
 	}
 }
+
+func TestRoomHostPromotionAndPartnerLeave(t *testing.T) {
+	srv := newTestServer()
+	handler := srv.Routes()
+
+	// 1. Host membuat room saat status playing
+	createBody := []byte(`{"gameId":"know-me","mood":"santai","displayName":"Dika"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rooms", bytes.NewReader(createBody))
+	req.Header.Set("X-Guest-Id", "dev_dika")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var createResp struct {
+		RoomCode string `json:"roomCode"`
+		WsTicket string `json:"wsTicket"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &createResp)
+	if createResp.WsTicket == "" {
+		t.Fatalf("expected wsTicket on createRoom")
+	}
+
+	// 2. Partner join
+	joinReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/join", bytes.NewReader([]byte(`{"displayName":"Nadya"}`)))
+	joinReq.Header.Set("X-Guest-Id", "dev_nadya")
+	joinRec := httptest.NewRecorder()
+	handler.ServeHTTP(joinRec, joinReq)
+	if joinRec.Code != http.StatusOK {
+		t.Fatalf("join failed: %d %s", joinRec.Code, joinRec.Body.String())
+	}
+	var joinResp struct {
+		WsTicket string `json:"wsTicket"`
+	}
+	_ = json.Unmarshal(joinRec.Body.Bytes(), &joinResp)
+	if joinResp.WsTicket == "" {
+		t.Fatalf("expected wsTicket on joinRoom")
+	}
+
+	// 3. Non-member minta ws-ticket -> 403 Forbidden
+	unauthTicketReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/ws-ticket", nil)
+	unauthTicketReq.Header.Set("X-Guest-Id", "dev_stranger")
+	unauthTicketRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthTicketRec, unauthTicketReq)
+	if unauthTicketRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-member ws-ticket, got %d", unauthTicketRec.Code)
+	}
+
+	// 4. Host keluar -> Partner otomatis dipromosikan menjadi Host
+	hostLeaveReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/leave", nil)
+	hostLeaveReq.Header.Set("X-Guest-Id", "dev_dika")
+	hostLeaveRec := httptest.NewRecorder()
+	handler.ServeHTTP(hostLeaveRec, hostLeaveReq)
+	if hostLeaveRec.Code != http.StatusOK || !strings.Contains(hostLeaveRec.Body.String(), `"host_promoted"`) {
+		t.Fatalf("expected host_promoted, got %d: %s", hostLeaveRec.Code, hostLeaveRec.Body.String())
+	}
+
+	// 5. Partner minta ws-ticket sekarang mendapat role=host
+	ticketReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/ws-ticket", nil)
+	ticketReq.Header.Set("X-Guest-Id", "dev_nadya")
+	ticketRec := httptest.NewRecorder()
+	handler.ServeHTTP(ticketRec, ticketReq)
+	if ticketRec.Code != http.StatusOK || !strings.Contains(ticketRec.Body.String(), `"role":"host"`) {
+		t.Fatalf("expected promoted partner to get role=host ticket, got %d: %s", ticketRec.Code, ticketRec.Body.String())
+	}
+
+	// 6. Pemain baru sekarang bisa join slot partner yang sudah kosong
+	newPartnerReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/join", bytes.NewReader([]byte(`{"displayName":"Bima"}`)))
+	newPartnerReq.Header.Set("X-Guest-Id", "dev_bima")
+	newPartnerRec := httptest.NewRecorder()
+	handler.ServeHTTP(newPartnerRec, newPartnerReq)
+	if newPartnerRec.Code != http.StatusOK || !strings.Contains(newPartnerRec.Body.String(), `"role":"partner"`) {
+		t.Fatalf("expected new player to join as partner, got %d: %s", newPartnerRec.Code, newPartnerRec.Body.String())
+	}
+
+	// 7. Partner baru keluar -> slot partner dibersihkan
+	partnerLeaveReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/leave", nil)
+	partnerLeaveReq.Header.Set("X-Guest-Id", "dev_bima")
+	partnerLeaveRec := httptest.NewRecorder()
+	handler.ServeHTTP(partnerLeaveRec, partnerLeaveReq)
+	if partnerLeaveRec.Code != http.StatusOK || !strings.Contains(partnerLeaveRec.Body.String(), `"partner_left"`) {
+		t.Fatalf("expected partner_left, got %d: %s", partnerLeaveRec.Code, partnerLeaveRec.Body.String())
+	}
+
+	// 8. Host baru keluar sendirian -> room ditutup permanen
+	soloLeaveReq := httptest.NewRequest(http.MethodPost, "/api/v1/rooms/"+createResp.RoomCode+"/leave", nil)
+	soloLeaveReq.Header.Set("X-Guest-Id", "dev_nadya")
+	soloLeaveRec := httptest.NewRecorder()
+	handler.ServeHTTP(soloLeaveRec, soloLeaveReq)
+	if soloLeaveRec.Code != http.StatusOK || !strings.Contains(soloLeaveRec.Body.String(), `"closed"`) {
+		t.Fatalf("expected closed, got %d: %s", soloLeaveRec.Code, soloLeaveRec.Body.String())
+	}
+}

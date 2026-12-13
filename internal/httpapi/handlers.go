@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"duaan-backend/internal/config"
+	"duaan-backend/internal/curhat"
 	"duaan-backend/internal/llm"
 	"duaan-backend/internal/store"
 	"duaan-backend/internal/telegram"
@@ -31,6 +32,7 @@ type Server struct {
 	pgStore    *store.PostgresStore
 	bot        *telegram.Bot
 	llm        *llm.Client
+	curhat     *curhat.Handler
 }
 
 func NewServer(
@@ -51,6 +53,12 @@ func NewServer(
 	}
 }
 
+func (s *Server) SetCurhatHandler(handler *curhat.Handler) {
+	if s != nil {
+		s.curhat = handler
+	}
+}
+
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealth)
@@ -68,6 +76,9 @@ func (s *Server) Routes() http.Handler {
 	if s.bot != nil {
 		mux.HandleFunc("/api/v1/telegram/webhook", s.bot.HandleWebhook)
 	}
+	if s.curhat != nil {
+		s.curhat.RegisterRoutes(mux)
+	}
 	return s.withCORS(mux)
 }
 
@@ -81,7 +92,7 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Telegram-Init-Data, X-Guest-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Telegram-Init-Data, X-Guest-Id, X-Dev-User-Id")
 
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -113,9 +124,12 @@ func (s *Server) resolveRequestUserID(r *http.Request) (string, *telegram.WebApp
 	}
 
 	if s.cfg.DevAllowGuest {
-		guestID := strings.TrimSpace(r.Header.Get("X-Guest-Id"))
+		guestID := strings.TrimSpace(r.Header.Get("X-Dev-User-Id"))
+		if guestID == "" {
+			guestID = strings.TrimSpace(r.Header.Get("X-Guest-Id"))
+		}
 		if guestID != "" {
-			if !strings.HasPrefix(guestID, "guest:") {
+			if !strings.HasPrefix(guestID, "guest:") && !strings.HasPrefix(guestID, "dev:") {
 				guestID = "guest:" + guestID
 			}
 			return guestID, nil, nil
@@ -231,6 +245,9 @@ func (s *Server) handleRoomsSubroute(w http.ResponseWriter, r *http.Request) {
 			return
 		case "leave":
 			s.handleLeaveRoom(w, r, code)
+			return
+		case "ws-ticket":
+			s.handleRoomWSTicket(w, r, code)
 			return
 		}
 	}
@@ -365,10 +382,18 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menyimpan state room"})
 		return
 	}
+	_ = s.stateStore.SetRoomMembers(r.Context(), code, userID, "")
+
+	wsTicket, _ := s.stateStore.IssueWSTicket(r.Context(), store.WSTicketPayload{
+		UserID:   userID,
+		RoomCode: code,
+		Role:     "host",
+	})
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"roomCode": code,
 		"role":     "host",
+		"wsTicket": wsTicket,
 		"state":    json.RawMessage(stateBytes),
 	})
 }
@@ -446,20 +471,37 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request, code str
 		rawState, _ = json.Marshal(fallbackState)
 	}
 
+	hostUserID, partnerUserID, _ := s.stateStore.GetRoomMembers(r.Context(), code)
+	if roomRec != nil {
+		if roomRec.HostUserID != "" {
+			hostUserID = roomRec.HostUserID
+		}
+		if roomRec.PartnerUserID != "" {
+			partnerUserID = roomRec.PartnerUserID
+		}
+	}
+
 	// Host membuka link undangannya sendiri -> kembalikan peran host tanpa mengisi slot partner
-	if roomRec != nil && roomRec.HostUserID != "" && roomRec.HostUserID == userID {
+	if hostUserID != "" && hostUserID == userID {
 		if len(rawState) > 0 {
 			_ = s.stateStore.SaveState(r.Context(), code, rawState)
 		}
+		_ = s.stateStore.SetRoomMembers(r.Context(), code, hostUserID, partnerUserID)
+		wsTicket, _ := s.stateStore.IssueWSTicket(r.Context(), store.WSTicketPayload{
+			UserID:   userID,
+			RoomCode: code,
+			Role:     "host",
+		})
 		writeJSON(w, http.StatusOK, map[string]any{
 			"roomCode": code,
 			"role":     "host",
+			"wsTicket": wsTicket,
 			"state":    rawState,
 		})
 		return
 	}
 
-	if roomRec != nil && roomRec.PartnerUserID != "" && roomRec.PartnerUserID != userID {
+	if partnerUserID != "" && partnerUserID != userID {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error": fmt.Sprintf("Room %s sudah penuh (2/2 pemain).", code),
 		})
@@ -515,12 +557,83 @@ func (s *Server) handleJoinRoom(w http.ResponseWriter, r *http.Request, code str
 	if err := s.stateStore.SaveState(r.Context(), code, json.RawMessage(updatedBytes)); err != nil {
 		log.Printf("[store] save joined state %s failed: %v", code, err)
 	}
+	_ = s.stateStore.SetRoomMembers(r.Context(), code, hostUserID, userID)
 	s.hub.BroadcastStateSync(r.Context(), code, json.RawMessage(updatedBytes))
+
+	wsTicket, _ := s.stateStore.IssueWSTicket(r.Context(), store.WSTicketPayload{
+		UserID:   userID,
+		RoomCode: code,
+		Role:     "partner",
+	})
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"roomCode": code,
 		"role":     "partner",
+		"wsTicket": wsTicket,
 		"state":    json.RawMessage(updatedBytes),
+	})
+}
+
+func (s *Server) handleRoomWSTicket(w http.ResponseWriter, r *http.Request, code string) {
+	if !validRoomCodeRe.MatchString(code) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Kode room harus 5 huruf."})
+		return
+	}
+	userID, _, err := s.resolveRequestUserID(r)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+
+	hostUserID, partnerUserID, hasMembers := s.stateStore.GetRoomMembers(r.Context(), code)
+	if s.pgStore != nil {
+		rec, pgErr := s.pgStore.GetRoomByCode(r.Context(), code)
+		if pgErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal memeriksa room"})
+			return
+		}
+		if rec == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("Room %s tidak ditemukan atau sudah berakhir.", code)})
+			return
+		}
+		if rec.HostUserID != "" {
+			hostUserID = rec.HostUserID
+		}
+		partnerUserID = rec.PartnerUserID
+		hasMembers = true
+	} else if !hasMembers {
+		exists, _ := s.stateStore.Exists(r.Context(), code)
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("Room %s tidak ditemukan atau sudah berakhir.", code)})
+			return
+		}
+	}
+
+	var role string
+	switch {
+	case hostUserID != "" && hostUserID == userID:
+		role = "host"
+	case partnerUserID != "" && partnerUserID == userID:
+		role = "partner"
+	default:
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Kamu tidak terdaftar sebagai anggota room ini."})
+		return
+	}
+
+	ticket, err := s.stateStore.IssueWSTicket(r.Context(), store.WSTicketPayload{
+		UserID:   userID,
+		RoomCode: code,
+		Role:     role,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "gagal menerbitkan tiket WebSocket"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"roomCode": code,
+		"role":     role,
+		"wsTicket": ticket,
 	})
 }
 
@@ -535,16 +648,154 @@ func (s *Server) handleLeaveRoom(w http.ResponseWriter, r *http.Request, code st
 		return
 	}
 
+	hostUserID, partnerUserID, _ := s.stateStore.GetRoomMembers(r.Context(), code)
+	snap, _ := s.stateStore.GetState(r.Context(), code)
+	var roomRec *store.RoomRecord
 	if s.pgStore != nil {
-		rec, pgErr := s.pgStore.GetRoomByCode(r.Context(), code)
-		if pgErr == nil && rec != nil && rec.HostUserID == userID {
+		var pgErr error
+		roomRec, pgErr = s.pgStore.GetRoomByCode(r.Context(), code)
+		if pgErr != nil {
+			log.Printf("[postgres] get room %s on leave failed: %v", code, pgErr)
+		}
+		if roomRec != nil {
+			if roomRec.HostUserID != "" {
+				hostUserID = roomRec.HostUserID
+			}
+			partnerUserID = roomRec.PartnerUserID
+			if len(snap) == 0 {
+				snap = roomRec.StateJSON
+			}
+		}
+	}
+
+	if hostUserID == "" && partnerUserID == "" && len(snap) == 0 && roomRec == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": "none"})
+		return
+	}
+
+	// 1. Host keluar: promosikan Partner jadi Host baru jika ada, atau tutup room jika solo
+	if hostUserID != "" && hostUserID == userID {
+		if partnerUserID != "" {
+			var stateMap map[string]any
+			if len(snap) > 0 {
+				_ = json.Unmarshal(snap, &stateMap)
+			}
+			if stateMap == nil {
+				stateMap = map[string]any{"roomCode": code, "mode": "sync", "status": "lobby"}
+			}
+			players, _ := stateMap["players"].(map[string]any)
+			if players == nil {
+				players = map[string]any{}
+			}
+			prevHostName := "Host"
+			if oldHost, ok := players["host"].(map[string]any); ok {
+				if n, _ := oldHost["name"].(string); strings.TrimSpace(n) != "" {
+					prevHostName = strings.TrimSpace(n)
+				}
+			} else if roomRec != nil && strings.TrimSpace(roomRec.HostName) != "" {
+				prevHostName = strings.TrimSpace(roomRec.HostName)
+			}
+
+			if partnerObj, ok := players["partner"].(map[string]any); ok && partnerObj != nil {
+				partnerObj["ready"] = true
+				players["host"] = partnerObj
+			} else {
+				partnerFallbackName := "Host"
+				if roomRec != nil && strings.TrimSpace(roomRec.PartnerName) != "" {
+					partnerFallbackName = strings.TrimSpace(roomRec.PartnerName)
+				}
+				players["host"] = map[string]any{"name": partnerFallbackName, "color": "#3B82F6", "ready": true}
+			}
+			players["partner"] = nil
+			stateMap["players"] = players
+			stateMap["presence"] = map[string]any{"host": "online", "partner": "offline"}
+
+			if st, _ := stateMap["status"].(string); st == "playing" {
+				stateMap["status"] = "lobby"
+				stateMap["game"] = nil
+				stateMap["recap"] = nil
+			}
+			stateMap["passActiveRole"] = "host"
+			stateMap["passHandoffPending"] = false
+
+			updatedBytes, mErr := json.Marshal(stateMap)
+			if mErr == nil {
+				if s.pgStore != nil {
+					if _, pErr := s.pgStore.PromotePartnerToHost(r.Context(), code, userID, json.RawMessage(updatedBytes)); pErr != nil {
+						log.Printf("[postgres] promote partner to host %s failed: %v", code, pErr)
+					}
+				}
+				_ = s.stateStore.SetRoomMembers(r.Context(), code, partnerUserID, "")
+				_ = s.stateStore.SaveState(r.Context(), code, json.RawMessage(updatedBytes))
+				s.hub.BroadcastHostPromoted(r.Context(), code, prevHostName, json.RawMessage(updatedBytes))
+			}
+
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":            true,
+				"action":        "host_promoted",
+				"newHostUserId": partnerUserID,
+			})
+			return
+		}
+
+		if s.pgStore != nil {
 			if closeErr := s.pgStore.CloseRoom(r.Context(), code); closeErr != nil {
 				log.Printf("[postgres] close room %s failed: %v", code, closeErr)
 			}
-			_ = s.stateStore.DeleteState(r.Context(), code)
 		}
+		_ = s.stateStore.DeleteState(r.Context(), code)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": "closed"})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+	// 2. Partner keluar: kosongkan slot partner agar room bisa menerima partner baru
+	if partnerUserID != "" && partnerUserID == userID {
+		var stateMap map[string]any
+		if len(snap) > 0 {
+			_ = json.Unmarshal(snap, &stateMap)
+		}
+		if stateMap != nil {
+			players, _ := stateMap["players"].(map[string]any)
+			if players == nil {
+				players = map[string]any{}
+			}
+			players["partner"] = nil
+			stateMap["players"] = players
+
+			presence, _ := stateMap["presence"].(map[string]any)
+			if presence == nil {
+				presence = map[string]any{}
+			}
+			presence["partner"] = "offline"
+			stateMap["presence"] = presence
+
+			if st, _ := stateMap["status"].(string); st == "playing" {
+				if mode, _ := stateMap["mode"].(string); mode == "sync" {
+					stateMap["status"] = "lobby"
+					stateMap["game"] = nil
+					stateMap["recap"] = nil
+				}
+			}
+
+			if updatedBytes, mErr := json.Marshal(stateMap); mErr == nil {
+				if s.pgStore != nil {
+					if _, cErr := s.pgStore.ClearRoomPartner(r.Context(), code, userID, json.RawMessage(updatedBytes)); cErr != nil {
+						log.Printf("[postgres] clear partner %s failed: %v", code, cErr)
+					}
+				}
+				_ = s.stateStore.SetRoomMembers(r.Context(), code, hostUserID, "")
+				_ = s.stateStore.SaveState(r.Context(), code, json.RawMessage(updatedBytes))
+				s.hub.BroadcastStateSync(r.Context(), code, json.RawMessage(updatedBytes))
+			}
+		} else if s.pgStore != nil {
+			_, _ = s.pgStore.ClearRoomPartner(r.Context(), code, userID, nil)
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": "partner_left"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "action": "ignored"})
 }
 
 func (s *Server) handleUserSync(w http.ResponseWriter, r *http.Request) {

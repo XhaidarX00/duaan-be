@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"duaan-backend/internal/config"
+	"duaan-backend/internal/curhat"
 	"duaan-backend/internal/httpapi"
 	"duaan-backend/internal/llm"
 	"duaan-backend/internal/store"
@@ -24,6 +25,8 @@ func main() {
 
 	if cfg.DevAllowGuest {
 		log.Printf("[warn] DEV_ALLOW_GUEST=true aktif (hanya gunakan saat dev lokal, matikan di produksi!)")
+	} else if len(cfg.AllowedOrigins) == 1 && cfg.AllowedOrigins[0] == "*" {
+		log.Printf("[warn] ALLOWED_ORIGINS=* di mode produksi — setel domain Mini App secara eksplisit agar CORS & WebSocket origin lebih aman")
 	}
 
 	// 1. Setup State Store: Redis (jika REDIS_URL diisi) atau Memory Fallback
@@ -126,6 +129,20 @@ func main() {
 		log.Printf("[init] LLM_API_KEY kosong — memakai bank soal PostgreSQL sepenuhnya")
 	}
 	apiServer := httpapi.NewServer(cfg, hub, stateStore, pgStore, bot, llmClient)
+
+	// 5. Setup Ruang Curhat AI (opsional — aktif otomatis jika GEMINI_API_KEY diisi)
+	if cfg.GeminiAPIKey != "" {
+		ch, err := curhat.NewHandler(rootCtx, cfg, pgStore.Pool())
+		if err != nil {
+			log.Printf("[warn] Ruang Curhat AI gagal diinisialisasi: %v", err)
+		} else {
+			apiServer.SetCurhatHandler(ch)
+			defer ch.Close()
+			log.Printf("[init] Ruang Curhat AI aktif (model: %s, voice: %s, kuota: %ds/hari)", cfg.GeminiLiveModel, cfg.GeminiLiveVoice, cfg.CurhatDailyQuotaSec)
+		}
+	} else {
+		log.Printf("[init] GEMINI_API_KEY kosong, fitur Ruang Curhat AI nonaktif")
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,

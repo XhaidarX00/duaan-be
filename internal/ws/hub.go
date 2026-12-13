@@ -33,14 +33,32 @@ type Client struct {
 	send     chan []byte
 	roomCode string
 	role     string // "host" | "partner"
+	roleMu   sync.RWMutex
 	closed   bool
 	mu       sync.Mutex
+}
+
+func (c *Client) getRole() string {
+	c.roleMu.RLock()
+	defer c.roleMu.RUnlock()
+	return c.role
+}
+
+func (c *Client) setRole(role string) {
+	c.roleMu.Lock()
+	c.role = role
+	c.roleMu.Unlock()
 }
 
 type LocalRoom struct {
 	code      string
 	clients   map[*Client]bool
 	cancelSub func()
+
+	persistMu    sync.Mutex
+	pendingState json.RawMessage
+	persistTimer *time.Timer
+	persisting   bool
 }
 
 type Hub struct {
@@ -79,8 +97,15 @@ func NewHub(cfg config.Config, stateStore store.RoomStateStore, pgStore *store.P
 }
 
 func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
-	code := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("room")))
-	role := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("role")))
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	tp, ok := h.stateStore.ConsumeWSTicket(r.Context(), ticket)
+	if !ok || tp == nil {
+		http.Error(w, "invalid or expired ws ticket", http.StatusUnauthorized)
+		return
+	}
+
+	code := strings.ToUpper(strings.TrimSpace(tp.RoomCode))
+	role := strings.ToLower(strings.TrimSpace(tp.Role))
 	if !validRoomCode.MatchString(code) {
 		http.Error(w, "invalid room code (must be 5 uppercase letters)", http.StatusBadRequest)
 		return
@@ -162,7 +187,7 @@ func (h *Hub) hasLocalHost(code string) bool {
 		return false
 	}
 	for c := range room.clients {
-		if c.role == "host" {
+		if c.getRole() == "host" {
 			return true
 		}
 	}
@@ -201,6 +226,39 @@ func (h *Hub) BroadcastStateSync(ctx context.Context, code string, rawState json
 	h.broadcastToRoom(ctx, code, "server", msg, nil)
 }
 
+// BroadcastHostPromoted mempromosikan koneksi partner aktif menjadi host dan mengirim event HOST_PROMOTED ke room.
+func (h *Hub) BroadcastHostPromoted(ctx context.Context, code string, previousHostName string, rawState json.RawMessage) {
+	h.promoteLocalPartner(code)
+	msg, err := json.Marshal(map[string]any{
+		"type":             "HOST_PROMOTED",
+		"previousHostName": previousHostName,
+		"state":            rawState,
+	})
+	if err != nil {
+		return
+	}
+	h.broadcastToRoom(ctx, code, "server", msg, nil)
+}
+
+func (h *Hub) promoteLocalPartner(code string) {
+	h.mu.RLock()
+	room, ok := h.rooms[code]
+	if !ok {
+		h.mu.RUnlock()
+		return
+	}
+	var partners []*Client
+	for c := range room.clients {
+		if c.getRole() == "partner" {
+			partners = append(partners, c)
+		}
+	}
+	h.mu.RUnlock()
+	for _, c := range partners {
+		c.setRole("host")
+	}
+}
+
 func (h *Hub) register(c *Client) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -215,14 +273,21 @@ func (h *Hub) register(c *Client) {
 			if env.InstanceID == h.instanceID {
 				return
 			}
+			var probe struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(env.Payload, &probe) == nil && probe.Type == "HOST_PROMOTED" {
+				h.promoteLocalPartner(c.roomCode)
+			}
 			h.deliverLocal(c.roomCode, env.SenderRole, env.Payload, nil)
 		})
 		h.rooms[c.roomCode] = room
 	}
 
 	// Batasi 1 koneksi aktif per peran (host/partner) — jika reconnect, tutup socket lama dengan rapi
+	cRole := c.getRole()
 	for existing := range room.clients {
-		if existing.role == c.role && existing != c {
+		if existing.getRole() == cRole && existing != c {
 			delete(room.clients, existing)
 			existing.close()
 		}
@@ -232,6 +297,7 @@ func (h *Hub) register(c *Client) {
 }
 
 func (h *Hub) unregister(c *Client) {
+	var roomToFlush *LocalRoom
 	h.mu.Lock()
 	room, ok := h.rooms[c.roomCode]
 	if ok {
@@ -244,17 +310,23 @@ func (h *Hub) unregister(c *Client) {
 				room.cancelSub()
 			}
 			delete(h.rooms, c.roomCode)
+			roomToFlush = room
 		}
 	}
 	h.mu.Unlock()
 
+	if roomToFlush != nil {
+		h.flushRoomPersist(roomToFlush)
+	}
+
 	// Kirim status 'away' untuk memicu banner Grace Period 5 menit di perangkat pasangan
+	role := c.getRole()
 	awayMsg, _ := json.Marshal(map[string]any{
 		"type":   "PRESENCE",
-		"role":   c.role,
+		"role":   role,
 		"status": "away",
 	})
-	h.broadcastToRoom(context.Background(), c.roomCode, c.role, awayMsg, c)
+	h.broadcastToRoom(context.Background(), c.roomCode, role, awayMsg, c)
 }
 
 func (h *Hub) deliverLocal(code string, senderRole string, payload []byte, exclude *Client) {
@@ -270,7 +342,7 @@ func (h *Hub) deliverLocal(code string, senderRole string, payload []byte, exclu
 			continue
 		}
 		// Jangan pantulkan pesan ke peran yang sama dari instance lain
-		if exclude == nil && c.role == senderRole {
+		if exclude == nil && c.getRole() == senderRole {
 			continue
 		}
 		targets = append(targets, c)
@@ -303,8 +375,10 @@ func (h *Hub) handleIncomingMessage(c *Client, raw []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 
-	// Host adalah sumber otoritatif untuk STATE_SYNC -> simpan ke Redis & metadata/recap ke Supabase Postgres
-	if envelope.Type == "STATE_SYNC" && c.role == "host" && len(envelope.State) > 0 {
+	role := c.getRole()
+
+	// Host adalah sumber otoritatif untuk STATE_SYNC -> simpan ke Redis & metadata ke Supabase Postgres (debounced & serialized)
+	if envelope.Type == "STATE_SYNC" && role == "host" && len(envelope.State) > 0 {
 		if h.shouldPreserveServerPartner(ctx, c.roomCode, envelope.State) {
 			if snap, err := h.stateStore.GetState(ctx, c.roomCode); err == nil && len(snap) > 0 {
 				syncMsg, _ := json.Marshal(map[string]any{
@@ -318,14 +392,95 @@ func (h *Hub) handleIncomingMessage(c *Client, raw []byte) {
 		if err := h.stateStore.SaveState(ctx, c.roomCode, envelope.State); err != nil {
 			log.Printf("[store] save state %s failed: %v", c.roomCode, err)
 		}
-		go h.persistToPostgresAsync(c.roomCode, envelope.State)
+		h.schedulePersist(c.roomCode, envelope.State)
 	}
 
 	// Teruskan pesan ke pasangan (lokal + Redis Pub/Sub)
-	h.broadcastToRoom(ctx, c.roomCode, c.role, raw, c)
+	h.broadcastToRoom(ctx, c.roomCode, role, raw, c)
 }
 
-func (h *Hub) persistToPostgresAsync(roomCode string, rawState json.RawMessage) {
+func (h *Hub) schedulePersist(roomCode string, rawState json.RawMessage) {
+	if h.pgStore == nil || len(rawState) == 0 {
+		return
+	}
+	h.mu.RLock()
+	room, ok := h.rooms[roomCode]
+	h.mu.RUnlock()
+	if !ok {
+		go h.persistToPostgres(roomCode, rawState)
+		return
+	}
+
+	copied := make(json.RawMessage, len(rawState))
+	copy(copied, rawState)
+
+	var statusProbe struct {
+		Status string `json:"status"`
+	}
+	_ = json.Unmarshal(copied, &statusProbe)
+	immediate := statusProbe.Status == "lobby" || statusProbe.Status == "recap" || statusProbe.Status == "home"
+
+	room.persistMu.Lock()
+	room.pendingState = copied
+	if room.persistTimer != nil {
+		room.persistTimer.Stop()
+		room.persistTimer = nil
+	}
+	if immediate {
+		room.persistMu.Unlock()
+		go h.drainRoomPersist(room)
+		return
+	}
+	room.persistTimer = time.AfterFunc(400*time.Millisecond, func() {
+		h.drainRoomPersist(room)
+	})
+	room.persistMu.Unlock()
+}
+
+func (h *Hub) flushRoomPersist(room *LocalRoom) {
+	if h.pgStore == nil || room == nil {
+		return
+	}
+	room.persistMu.Lock()
+	if room.persistTimer != nil {
+		room.persistTimer.Stop()
+		room.persistTimer = nil
+	}
+	hasPending := len(room.pendingState) > 0
+	room.persistMu.Unlock()
+	if hasPending {
+		h.drainRoomPersist(room)
+	}
+}
+
+func (h *Hub) drainRoomPersist(room *LocalRoom) {
+	if h.pgStore == nil || room == nil {
+		return
+	}
+	room.persistMu.Lock()
+	if room.persisting {
+		room.persistMu.Unlock()
+		return
+	}
+	room.persisting = true
+	room.persistMu.Unlock()
+
+	for {
+		room.persistMu.Lock()
+		next := room.pendingState
+		room.pendingState = nil
+		if len(next) == 0 {
+			room.persisting = false
+			room.persistMu.Unlock()
+			return
+		}
+		room.persistMu.Unlock()
+
+		h.persistToPostgres(room.code, next)
+	}
+}
+
+func (h *Hub) persistToPostgres(roomCode string, rawState json.RawMessage) {
 	if h.pgStore == nil {
 		return
 	}
@@ -337,7 +492,6 @@ func (h *Hub) persistToPostgresAsync(roomCode string, rawState json.RawMessage) 
 			Host    *struct{ Name string `json:"name"` } `json:"host"`
 			Partner *struct{ Name string `json:"name"` } `json:"partner"`
 		} `json:"players"`
-		Recap *store.GameSessionRecord `json:"recap"`
 	}
 	if err := json.Unmarshal(rawState, &parsed); err != nil {
 		return
@@ -357,12 +511,6 @@ func (h *Hub) persistToPostgresAsync(roomCode string, rawState json.RawMessage) 
 
 	if err := h.pgStore.UpdateRoomState(ctx, roomCode, parsed.GameID, parsed.Mood, hostName, partnerName, parsed.Status, rawState); err != nil {
 		log.Printf("[postgres] update room %s failed: %v", roomCode, err)
-	}
-
-	if parsed.Status == "recap" && parsed.Recap != nil && parsed.Recap.ID != "" {
-		if err := h.pgStore.SaveGameSession(ctx, *parsed.Recap); err != nil {
-			log.Printf("[postgres] save recap failed: %v", err)
-		}
 	}
 }
 

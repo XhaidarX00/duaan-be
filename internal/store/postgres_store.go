@@ -588,6 +588,64 @@ WHERE code = $1
 	return tag.RowsAffected() > 0, nil
 }
 
+func (p *PostgresStore) PromotePartnerToHost(ctx context.Context, code, expectedHostUserID string, stateJSON json.RawMessage) (bool, error) {
+	if p == nil {
+		return true, nil
+	}
+	var stateParam any
+	if len(stateJSON) > 0 {
+		stateParam = string(stateJSON)
+	}
+	const q = `
+UPDATE rooms
+SET host_user_id = rooms.partner_user_id,
+    host_name = COALESCE(NULLIF(rooms.partner_name, ''), 'Host'),
+    partner_user_id = NULL,
+    partner_name = NULL,
+    status = CASE WHEN rooms.status = 'playing' THEN 'lobby' ELSE rooms.status END,
+    state_json = COALESCE($3::jsonb, rooms.state_json),
+    expires_at = GREATEST(rooms.expires_at, NOW() + INTERVAL '24 hours'),
+    updated_at = NOW()
+WHERE code = $1
+  AND status <> 'closed'
+  AND expires_at > NOW()
+  AND COALESCE(partner_user_id, '') <> ''
+  AND ($2 = '' OR host_user_id = $2);
+`
+	tag, err := p.pool.Exec(ctx, q, strings.ToUpper(strings.TrimSpace(code)), expectedHostUserID, stateParam)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+func (p *PostgresStore) ClearRoomPartner(ctx context.Context, code, expectedPartnerUserID string, stateJSON json.RawMessage) (bool, error) {
+	if p == nil {
+		return true, nil
+	}
+	var stateParam any
+	if len(stateJSON) > 0 {
+		stateParam = string(stateJSON)
+	}
+	const q = `
+UPDATE rooms
+SET partner_user_id = NULL,
+    partner_name = NULL,
+    status = CASE WHEN rooms.status = 'playing' THEN 'lobby' ELSE rooms.status END,
+    state_json = COALESCE($3::jsonb, rooms.state_json),
+    updated_at = NOW()
+WHERE code = $1
+  AND status <> 'closed'
+  AND expires_at > NOW()
+  AND partner_user_id = $2;
+`
+	tag, err := p.pool.Exec(ctx, q, strings.ToUpper(strings.TrimSpace(code)), expectedPartnerUserID, stateParam)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 func (p *PostgresStore) CloseRoom(ctx context.Context, code string) error {
 	if p == nil || strings.TrimSpace(code) == "" {
 		return nil
@@ -615,7 +673,8 @@ VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7::jsonb, NOW() + INTERVAL '24 hour
 ON CONFLICT (code) DO UPDATE SET
     game_id = EXCLUDED.game_id,
     mood = EXCLUDED.mood,
-    partner_name = COALESCE(EXCLUDED.partner_name, rooms.partner_name),
+    host_name = EXCLUDED.host_name,
+    partner_name = CASE WHEN rooms.partner_user_id IS NULL THEN NULL ELSE COALESCE(EXCLUDED.partner_name, rooms.partner_name) END,
     status = EXCLUDED.status,
     state_json = COALESCE(EXCLUDED.state_json, rooms.state_json),
     expires_at = GREATEST(rooms.expires_at, NOW() + INTERVAL '24 hours'),
@@ -729,6 +788,13 @@ func (p *PostgresStore) Health(ctx context.Context) (string, error) {
 		return "postgres-error", err
 	}
 	return "supabase-connected", nil
+}
+
+func (p *PostgresStore) Pool() *pgxpool.Pool {
+	if p == nil {
+		return nil
+	}
+	return p.pool
 }
 
 func (p *PostgresStore) Close() {
